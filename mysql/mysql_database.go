@@ -1,38 +1,49 @@
 package mysql
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	"golang.org/x/crypto/ssh"
 	"io"
-	"log"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/go-yaaf/yaaf-common/database"
 	"github.com/go-yaaf/yaaf-common/logger"
 	"github.com/go-yaaf/yaaf-common/messaging"
-
-	_ "github.com/go-sql-driver/mysql"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 // region Configuration helpers ----------------------------------------------------------------------------------------
 
-// SSHConfig holds the SSH configuration
+const (
+	maxSSHKeyFileSize = 1 << 20 // 1 MiB limit for SSH private key files
+	defaultSSHTimeout = 15 * time.Second
+	maxIdentifierLen  = 128
+)
+
+// SSHConfig holds the SSH bastion/tunnel configuration.
 type SSHConfig struct {
-	Username string
-	Password string
-	Host     string
-	Port     int
-	KeyFile  string
+	Username              string
+	Password              string
+	Host                  string
+	Port                  int
+	KeyFile               string
+	KnownHostsFile        string
+	HostKeyCallback       ssh.HostKeyCallback
+	InsecureIgnoreHostKey bool
 }
 
-// DBConfig holds the MySQL database configuration
+// DBConfig holds the MySQL database connection configuration.
 type DBConfig struct {
 	Username string
 	Password string
@@ -43,15 +54,28 @@ type DBConfig struct {
 	Driver   string
 }
 
-// ConnectionString returns DNS connection
+// ConnectionString returns a properly formatted MySQL DSN connection string using go-sql-driver/mysql.
 func (c *DBConfig) ConnectionString() string {
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s", c.Username, c.Password, c.Host, c.Port, c.DBName)
+	return formatDSN(c, net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+}
+
+func formatDSN(dbCfg *DBConfig, addr string) string {
+	cfg := mysqldriver.NewConfig()
+	cfg.User = dbCfg.Username
+	cfg.Passwd = dbCfg.Password
+	cfg.Net = "tcp"
+	cfg.Addr = addr
+	cfg.DBName = dbCfg.DBName
+	cfg.ParseTime = true
+	cfg.ClientFoundRows = true
+	return cfg.FormatDSN()
 }
 
 //endregion
 
 // region Database store definitions -----------------------------------------------------------------------------------
 
+// MySqlDatabase implements database.IDatabase and database.IDatastore backed by a MySQL 8+ connection.
 type MySqlDatabase struct {
 	pgDb   *sql.DB               // The sql connection
 	bus    messaging.IMessageBus // Message bus for change notifications
@@ -60,82 +84,146 @@ type MySqlDatabase struct {
 	tunnel net.Listener          // SSH tunnel (in case of connection over SSH)
 }
 
+var (
+	_ database.IDatabase      = (*MySqlDatabase)(nil)
+	_ database.IDatastore     = (*MySqlDatabase)(nil)
+	_ database.IQuery         = (*mSqlDatabaseQuery)(nil)
+	_ database.IAdvancedQuery = (*unsupportedAdvancedQuery)(nil)
+)
+
+func ensureContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// validateIdentifier ensures SQL identifiers (table names, shard keys, JSON field names, aliases)
+// contain only safe ASCII characters to prevent SQL injection.
+func validateIdentifier(name string) error {
+	if name == "" {
+		return fmt.Errorf("identifier must not be empty")
+	}
+	if len(name) > maxIdentifierLen {
+		return fmt.Errorf("identifier exceeds maximum length of %d", maxIdentifierLen)
+	}
+	if name[0] == '.' || name[len(name)-1] == '.' || strings.Contains(name, "..") {
+		return fmt.Errorf("invalid identifier %q: malformed dot notation", name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '_' && c != '.' && c != '-' {
+			return fmt.Errorf("invalid identifier %q: contains disallowed character %q", name, c)
+		}
+	}
+	return nil
+}
+
+// jsonPath converts a validated dot-delimited field name into a MySQL JSON path ($."a"."b").
+func jsonPath(field string) string {
+	segments := strings.Split(field, ".")
+	var b strings.Builder
+	b.WriteByte('$')
+	for _, seg := range segments {
+		b.WriteString(`."`)
+		b.WriteString(seg)
+		b.WriteByte('"')
+	}
+	return b.String()
+}
+
+// sqlPlaceholders returns n comma-separated '?' placeholders.
+func sqlPlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n == 1 {
+		return "?"
+	}
+	return strings.Repeat("?, ", n-1) + "?"
+}
+
+func stringsToAny(in []string) []any {
+	out := make([]any, len(in))
+	for i, s := range in {
+		out[i] = s
+	}
+	return out
+}
+
 const (
-	sqlInsert      = `INSERT INTO "%s" (id, data) VALUES ($1, $2)`
-	sqlUpdate      = `UPDATE "%s" SET data = $2 WHERE id = $1`
-	sqlUpsert      = `INSERT INTO "%s" (id, data) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET data = $2`
-	sqlDelete      = `DELETE FROM "%s" WHERE id = $1`
-	sqlBulkDelete  = `DELETE FROM "%s" WHERE id = ANY($1)`
-	ddlDropTable   = `DROP TABLE IF EXISTS "%s" CASCADE`
-	ddlCreateTable = `CREATE TABLE IF NOT EXISTS "%s" (id character varying PRIMARY KEY NOT NULL, data jsonb NOT NULL default '{}')`
-	ddlCreateIndex = `CREATE INDEX IF NOT EXISTS %s_%s_idx ON "%s" USING BTREE ((data->>'%s'))`
-	ddlPurgeTable  = `TRUNCATE "%s" RESTART IDENTITY CASCADE`
+	sqlInsert      = "INSERT INTO `%s` (`id`, `data`) VALUES (?, ?)"
+	sqlUpdate      = "UPDATE `%s` SET `data` = ? WHERE `id` = ?"
+	sqlUpsert      = "INSERT INTO `%s` (`id`, `data`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `data` = ?"
+	sqlDelete      = "DELETE FROM `%s` WHERE `id` = ?"
+	ddlDropTable   = "DROP TABLE IF EXISTS `%s`"
+	ddlCreateTable = "CREATE TABLE IF NOT EXISTS `%s` (`id` VARCHAR(255) NOT NULL PRIMARY KEY, `data` JSON NOT NULL)"
+	ddlCreateIndex = "CREATE INDEX `%s_%s_idx` ON `%s` ((CAST(JSON_UNQUOTE(JSON_EXTRACT(`data`, '%s')) AS CHAR(255))))"
+	ddlPurgeTable  = "TRUNCATE TABLE `%s`"
 )
 
 // endregion
 
 // region Factory method for Database store ----------------------------------------------------------------------------
 
-// NewMySqlStore factory method for datastore
+// NewMySqlStore creates a new database.IDatastore connected using the provided URI.
 //
-// param: URI - represents the database connection string in the format of: mysql://user:password@host:port/database_name?application_name
-// return: IDatabase instance, error
+// URI format: mysql://user:password@host:port/database_name?application_name
 func NewMySqlStore(URI string) (database.IDatastore, error) {
-	if db, sshCli, tunnel, err := openConnection(URI); err != nil {
+	db, sshCli, tunnel, err := openConnection(URI)
+	if err != nil {
 		return nil, err
-	} else {
-		dbs := &MySqlDatabase{
-			pgDb:   db,
-			uri:    URI,
-			ssh:    sshCli,
-			tunnel: tunnel,
-		}
-		return dbs, nil
 	}
+	return &MySqlDatabase{
+		pgDb:   db,
+		uri:    URI,
+		ssh:    sshCli,
+		tunnel: tunnel,
+	}, nil
 }
 
-// NewMySqlDatabase factory method for database
+// NewMySqlDatabase creates a new database.IDatabase connected using the provided URI.
 //
-// param: URI - represents the database connection string in the format of: mysql://user:password@host:port/database_name?application_name
-// return: IDatabase instance, error
+// URI format: mysql://user:password@host:port/database_name?application_name
 func NewMySqlDatabase(URI string) (database.IDatabase, error) {
-	if db, sshCli, tunnel, err := openConnection(URI); err != nil {
+	db, sshCli, tunnel, err := openConnection(URI)
+	if err != nil {
 		return nil, err
-	} else {
-		dbs := &MySqlDatabase{
-			pgDb:   db,
-			uri:    URI,
-			ssh:    sshCli,
-			tunnel: tunnel,
-		}
-		return dbs, nil
 	}
+	return &MySqlDatabase{
+		pgDb:   db,
+		uri:    URI,
+		ssh:    sshCli,
+		tunnel: tunnel,
+	}, nil
 }
 
-// NewMySqlDatabaseWithMessageBus factory method for database with injected message bus
+// NewMySqlDatabaseWithMessageBus creates a new database.IDatabase with an injected message bus
+// for publishing entity change notifications.
 //
-// param: URI - represents the database connection string in the format of: postgresql://user:password@host:port/database_name?application_name
-// return: IDatabase instance, error
+// URI format: mysql://user:password@host:port/database_name?application_name
 func NewMySqlDatabaseWithMessageBus(URI string, bus messaging.IMessageBus) (database.IDatabase, error) {
-	if db, sshCli, tunnel, err := openConnection(URI); err != nil {
+	db, sshCli, tunnel, err := openConnection(URI)
+	if err != nil {
 		return nil, err
-	} else {
-		dbs := &MySqlDatabase{
-			pgDb:   db,
-			uri:    URI,
-			ssh:    sshCli,
-			tunnel: tunnel,
-			bus:    bus,
-		}
-		return dbs, nil
 	}
+	return &MySqlDatabase{
+		pgDb:   db,
+		uri:    URI,
+		ssh:    sshCli,
+		tunnel: tunnel,
+		bus:    bus,
+	}, nil
 }
 
-// Ping Test database connectivity
-//
-// param: retries - how many retries are required (max 10)
-// param: intervalInSeconds - time interval (in seconds) between retries (max 60)
-func (dbs *MySqlDatabase) Ping(retries uint, intervalInSeconds uint) error {
+// Ping tests database connectivity, retrying up to retries times (capped at 10)
+// with intervalInSeconds delay between attempts (capped at 60).
+func (dbs *MySqlDatabase) Ping(ctx context.Context, retries uint, intervalInSeconds uint) error {
+	ctx = ensureContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if retries > 10 {
 		retries = 10
@@ -145,145 +233,193 @@ func (dbs *MySqlDatabase) Ping(retries uint, intervalInSeconds uint) error {
 		intervalInSeconds = 60
 	}
 
+	var lastErr error
 	for try := 1; try <= int(retries); try++ {
-		err := dbs.pgDb.Ping()
-		if err == nil {
+		lastErr = dbs.pgDb.PingContext(ctx)
+		if lastErr == nil {
 			return nil
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 
-		// In case of failure, sleep and try again after 10 seconds
-		logger.Debug("ping to database failed try %d of 5", try)
+		logger.Debug("ping to database failed try %d of %d", try, retries)
 
-		// time.Second
-		duration := time.Second * time.Duration(intervalInSeconds)
-		time.Sleep(duration)
+		if try < int(retries) {
+			duration := time.Second * time.Duration(intervalInSeconds)
+			timer := time.NewTimer(duration)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	if lastErr != nil {
+		return fmt.Errorf("could not establish database connection: %w", lastErr)
 	}
 	return fmt.Errorf("could not establish database connection")
 }
 
-// Close DB and free resources
+// Close releases the database connection pool and any underlying SSH tunnel and client resources.
 func (dbs *MySqlDatabase) Close() error {
+	var errs []error
 
-	// Close SSH tunnel
 	if dbs.tunnel != nil {
-		_ = dbs.tunnel.Close()
+		if err := dbs.tunnel.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
-	// Close SSH connection
 	if dbs.ssh != nil {
-		_ = dbs.ssh.Close()
+		if err := dbs.ssh.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
-	// Close database connection
 	if dbs.pgDb != nil {
-		_ = dbs.pgDb.Close()
+		if err := dbs.pgDb.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
-// CloneDatabase Returns a clone (copy) of the database instance
+// CloneDatabase returns a new database.IDatabase instance connected with the same URI and message bus.
 func (dbs *MySqlDatabase) CloneDatabase() (database.IDatabase, error) {
 	return NewMySqlDatabaseWithMessageBus(dbs.uri, dbs.bus)
 }
 
-// CloneDatastore Returns a clone (copy) of the database instance
+// CloneDatastore returns a new database.IDatastore instance connected with the same URI.
 func (dbs *MySqlDatabase) CloneDatastore() (database.IDatastore, error) {
 	return NewMySqlStore(dbs.uri)
 }
 
-// Resolve table name from entity class name and shard keys
-func tableName(table string, keys ...string) (tblName string) {
-
-	tblName = table
-
-	if len(keys) == 0 {
-		return tblName
+// tableName resolves a table name template using optional shard keys and current year/month placeholders.
+func tableName(table string, keys ...string) string {
+	if len(keys) == 0 || !strings.Contains(table, "{{") {
+		return table
 	}
 
-	// replace accountId placeholder with the first key
-	tblName = strings.Replace(tblName, "{{accountId}}", "{{0}}", -1)
-
+	tblName := strings.ReplaceAll(table, "{{accountId}}", "{{0}}")
 	for idx, key := range keys {
 		placeHolder := fmt.Sprintf("{{%d}}", idx)
-		tblName = strings.Replace(tblName, placeHolder, key, -1)
+		tblName = strings.ReplaceAll(tblName, placeHolder, key)
 	}
 
-	// Replace templates: {{year}}
-	tblName = strings.Replace(tblName, "{{year}}", time.Now().Format("2006"), -1)
+	now := time.Now()
+	tblName = strings.ReplaceAll(tblName, "{{year}}", now.Format("2006"))
+	tblName = strings.ReplaceAll(tblName, "{{month}}", now.Format("01"))
 
-	// Replace templates: {{month}}
-	tblName = strings.Replace(tblName, "{{month}}", time.Now().Format("01"), -1)
-
-	// TODO: Replace templates: {{week}}
-
-	return
+	return tblName
 }
 
 //endregion
 
 // region Connectivity Methods -----------------------------------------------------------------------------------------
 
-// parseConnectionString Convert URI style connection to DB connection string in the format of:
-// postgres://user:password@host:port/database_name
-// to MYSQL connection string: [username[:password]@][protocol[(address)]]/dbname[?param1=value1&...&paramN=valueN]
-// return: driver name, connection string, error
+// parseConnectionString parses a mysql:// URI into DBConfig and optional SSHConfig.
+// Error messages redact credentials so passwords are never leaked in logs.
 func parseConnectionString(dbUri string) (*DBConfig, *SSHConfig, error) {
 	uri, err := url.Parse(strings.TrimSpace(dbUri))
 	if err != nil {
-		return nil, nil, fmt.Errorf("URI: %s parsing failed: %s", dbUri, err.Error())
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
+			return nil, nil, fmt.Errorf("URI parsing failed: %w", urlErr.Err)
+		}
+		return nil, nil, fmt.Errorf("URI parsing failed")
 	}
 
 	dbCfg := &DBConfig{}
-	dbCfg.Username = uri.User.Username()
-	dbCfg.Password, _ = uri.User.Password()
+	if uri.User != nil {
+		dbCfg.Username = uri.User.Username()
+		dbCfg.Password, _ = uri.User.Password()
+	}
 	dbCfg.Driver = strings.ToLower(uri.Scheme)
 	if dbCfg.Driver != "mysql" {
-		return nil, nil, fmt.Errorf("schema for postgresql database must be: mysql")
+		return nil, nil, fmt.Errorf("scheme for mysql database must be: mysql")
 	}
 
-	dbCfg.DBName = strings.TrimPrefix(uri.Path, "/") // Remove slash
-	if host, port, er := net.SplitHostPort(uri.Host); er != nil {
-		return nil, nil, fmt.Errorf("URI: %s host:port parsing failed: %s", uri, er.Error())
-	} else {
-		dbCfg.Host = host
-		dbCfg.Port, _ = strconv.Atoi(port)
+	dbCfg.DBName = strings.TrimPrefix(uri.Path, "/")
+	host, portStr, er := net.SplitHostPort(uri.Host)
+	if er != nil {
+		return nil, nil, fmt.Errorf("URI %s host:port parsing failed: %w", uri.Redacted(), er)
 	}
+	port, er := strconv.Atoi(portStr)
+	if er != nil || port < 1 || port > 65535 {
+		return nil, nil, fmt.Errorf("URI %s has invalid port %q", uri.Redacted(), portStr)
+	}
+	dbCfg.Host = host
+	dbCfg.Port = port
 
-	// Get the app name
 	params := uri.Query()
-	if _, ok := params["application_name"]; ok {
-		dbCfg.AppName = params["application_name"][0]
-	} else if _, ok := params["ApplicationName"]; ok {
-		dbCfg.AppName = params["ApplicationName"][0]
-	} else {
-		executablePath := os.Args[0]                  // Gets the path of the currently running executable
-		dbCfg.AppName = filepath.Base(executablePath) // Extracts the executable name from the path
+	if appName := params.Get("application_name"); appName != "" {
+		dbCfg.AppName = appName
+	} else if appName := params.Get("ApplicationName"); appName != "" {
+		dbCfg.AppName = appName
+	} else if len(os.Args) > 0 {
+		dbCfg.AppName = filepath.Base(os.Args[0])
 	}
 
-	// Check for connection over SSH
-	sshCfg := &SSHConfig{}
-	if _, ok := params["ssh_host"]; ok {
-		sshCfg.Host = params["ssh_host"][0]
-	} else {
+	sshHost := params.Get("ssh_host")
+	if sshHost == "" {
 		return dbCfg, nil, nil
 	}
-	if _, ok := params["ssh_port"]; ok {
-		sshPort := params["ssh_port"][0]
-		sshCfg.Port, _ = strconv.Atoi(sshPort)
+
+	sshCfg := &SSHConfig{
+		Host:           sshHost,
+		Port:           22,
+		Username:       params.Get("ssh_user"),
+		Password:       params.Get("ssh_pwd"),
+		KeyFile:        params.Get("ssh_key_file"),
+		KnownHostsFile: params.Get("ssh_known_hosts"),
 	}
-	if _, ok := params["ssh_user"]; ok {
-		sshCfg.Username = params["ssh_user"][0]
+	if sshPortStr := params.Get("ssh_port"); sshPortStr != "" {
+		sshPort, er := strconv.Atoi(sshPortStr)
+		if er != nil || sshPort < 1 || sshPort > 65535 {
+			return nil, nil, fmt.Errorf("invalid ssh_port %q", sshPortStr)
+		}
+		sshCfg.Port = sshPort
 	}
-	if _, ok := params["ssh_pwd"]; ok {
-		sshCfg.Password = params["ssh_pwd"][0]
+	if insecureStr := params.Get("ssh_insecure_ignore_host_key"); insecureStr != "" {
+		insecure, er := strconv.ParseBool(insecureStr)
+		if er != nil {
+			return nil, nil, fmt.Errorf("invalid ssh_insecure_ignore_host_key %q: %w", insecureStr, er)
+		}
+		sshCfg.InsecureIgnoreHostKey = insecure
 	}
 	return dbCfg, sshCfg, nil
 }
 
-// openConnection open Database connection	with / without SSH
-func openConnection(URI string) (*sql.DB, *ssh.Client, net.Listener, error) {
+// resolveHostKeyCallback returns the SSH host key verification callback.
+// Verification is enforced via known_hosts unless a custom callback or explicit insecure opt-in is configured.
+func resolveHostKeyCallback(config *SSHConfig) (ssh.HostKeyCallback, error) {
+	if config.HostKeyCallback != nil {
+		return config.HostKeyCallback, nil
+	}
+	if config.InsecureIgnoreHostKey {
+		logger.Warn("SSH host key verification is disabled; connection is vulnerable to MITM attacks")
+		return ssh.InsecureIgnoreHostKey(), nil
+	}
 
-	// Get configurations
+	knownHostsPath := config.KnownHostsFile
+	if knownHostsPath == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve home directory for ssh known_hosts: %w", err)
+		}
+		knownHostsPath = filepath.Join(home, ".ssh", "known_hosts")
+	}
+	callback, err := knownhosts.New(knownHostsPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load ssh known_hosts from %q: %w", knownHostsPath, err)
+	}
+	return callback, nil
+}
+
+// openConnection opens a database connection, optionally over an SSH tunnel.
+func openConnection(URI string) (*sql.DB, *ssh.Client, net.Listener, error) {
 	dbCfg, sshCfg, err := parseConnectionString(URI)
 	if err != nil {
 		return nil, nil, nil, err
@@ -292,126 +428,139 @@ func openConnection(URI string) (*sql.DB, *ssh.Client, net.Listener, error) {
 		return openConnectionOverSSH(dbCfg, sshCfg)
 	}
 
-	// Open standard connection
 	cli, er := sql.Open(dbCfg.Driver, dbCfg.ConnectionString())
 	if er != nil {
 		return nil, nil, nil, er
 	}
 
-	// Ping the DB to test the connection
-	er = cli.Ping()
-	if er != nil {
+	if er = cli.Ping(); er != nil {
+		_ = cli.Close()
 		return nil, nil, nil, er
 	}
-	return cli, nil, nil, er
+	return cli, nil, nil, nil
 }
 
 func openConnectionOverSSH(dbCfg *DBConfig, sshCfg *SSHConfig) (*sql.DB, *ssh.Client, net.Listener, error) {
-
-	// Establish SSH connection
 	sshClient, err := connectSSH(sshCfg)
 	if err != nil {
-		log.Fatalf("Failed to establish SSH connection: %v", err)
+		return nil, nil, nil, fmt.Errorf("failed to establish SSH connection: %w", err)
 	}
 
-	// Create an SSH tunnel
 	tunnel, err := createSSHTunnel(sshClient, dbCfg)
 	if err != nil {
-		log.Fatalf("Failed to create SSH tunnel: %v", err)
+		_ = sshClient.Close()
+		return nil, nil, nil, fmt.Errorf("failed to create SSH tunnel: %w", err)
 	}
 
-	// Connect to the MySQL database
-	localAddr := tunnel.Addr().String()
-	dsn := fmt.Sprintf("%s:%s@tcp(%s)/%s", dbCfg.Username, dbCfg.Password, localAddr, dbCfg.DBName)
-	if dbs, er := sql.Open(dbCfg.Driver, dsn); er != nil {
-		return nil, nil, nil, fmt.Errorf("failed to connect to MySQL: %v", err)
-	} else {
-		return dbs, sshClient, tunnel, nil
+	dsn := formatDSN(dbCfg, tunnel.Addr().String())
+	dbs, er := sql.Open(dbCfg.Driver, dsn)
+	if er != nil {
+		_ = tunnel.Close()
+		_ = sshClient.Close()
+		return nil, nil, nil, fmt.Errorf("failed to connect to MySQL: %w", er)
 	}
+	return dbs, sshClient, tunnel, nil
 }
 
-// connectSSH establishes an SSH connection
+// connectSSH establishes an SSH client connection with host key verification.
 func connectSSH(config *SSHConfig) (*ssh.Client, error) {
 	var auth []ssh.AuthMethod
 	if config.Password != "" {
 		auth = append(auth, ssh.Password(config.Password))
 	} else {
+		if config.KeyFile == "" {
+			return nil, fmt.Errorf("ssh key file path is empty and no password was provided")
+		}
 		file, err := os.Open(config.KeyFile)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to open private key: %w", err)
 		}
 		defer func() { _ = file.Close() }()
 
-		key, err := io.ReadAll(file)
+		key, err := io.ReadAll(io.LimitReader(file, maxSSHKeyFileSize+1))
 		if err != nil {
-			return nil, fmt.Errorf("failed to read private key: %v", err)
+			return nil, fmt.Errorf("failed to read private key: %w", err)
+		}
+		if len(key) > maxSSHKeyFileSize {
+			return nil, fmt.Errorf("private key file exceeds maximum allowed size of %d bytes", maxSSHKeyFileSize)
 		}
 
 		signer, err := ssh.ParsePrivateKey(key)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse private key: %v", err)
+			return nil, fmt.Errorf("failed to parse private key: %w", err)
 		}
 
 		auth = append(auth, ssh.PublicKeys(signer))
 	}
 
+	hostKeyCallback, err := resolveHostKeyCallback(config)
+	if err != nil {
+		return nil, err
+	}
+
 	clientConfig := &ssh.ClientConfig{
 		User:            config.Username,
 		Auth:            auth,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: hostKeyCallback,
+		Timeout:         defaultSSHTimeout,
 	}
 
-	address := fmt.Sprintf("%s:%d", config.Host, config.Port)
+	address := net.JoinHostPort(config.Host, strconv.Itoa(config.Port))
 	return ssh.Dial("tcp", address, clientConfig)
 }
 
-// createSSHTunnel creates an SSH tunnel for the MySQL connection
+// createSSHTunnel creates a local TCP listener that forwards connections over the SSH client.
 func createSSHTunnel(client *ssh.Client, dbConfig *DBConfig) (net.Listener, error) {
-	localEndpoint := fmt.Sprintf("127.0.0.1:0")
-	remoteEndpoint := fmt.Sprintf("%s:%d", dbConfig.Host, dbConfig.Port)
+	remoteEndpoint := net.JoinHostPort(dbConfig.Host, strconv.Itoa(dbConfig.Port))
 
-	listener, err := net.Listen("tcp", localEndpoint)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create local listener: %v", err)
+		return nil, fmt.Errorf("failed to create local listener: %w", err)
 	}
 
 	go func() {
 		for {
-			localConn, err := listener.Accept()
-			if err != nil {
-				log.Fatalf("failed to accept local connection: %v", err)
+			localConn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				if errors.Is(acceptErr, net.ErrClosed) {
+					return
+				}
+				logger.Warn("failed to accept local tunnel connection: %s", acceptErr.Error())
+				return
 			}
 
-			remoteConn, err := client.Dial("tcp", remoteEndpoint)
-			if err != nil {
-				log.Fatalf("failed to connect to remote endpoint: %v", err)
+			remoteConn, dialErr := client.Dial("tcp", remoteEndpoint)
+			if dialErr != nil {
+				_ = localConn.Close()
+				logger.Warn("failed to connect to remote endpoint: %s", dialErr.Error())
+				continue
 			}
 
-			go func() {
-				defer func() { _ = localConn.Close() }()
-				defer func() { _ = remoteConn.Close() }()
-				copyConn(localConn, remoteConn)
-			}()
+			go copyConn(localConn, remoteConn)
 		}
 	}()
 
 	return listener, nil
 }
 
-// copyConn copies data between two connections
+// copyConn bidirectionally copies data between src and dst and waits for both directions to finish.
 func copyConn(src, dst net.Conn) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+
 	go func() {
-		defer func() { _ = src.Close() }()
+		defer wg.Done()
 		defer func() { _ = dst.Close() }()
+		_, _ = io.Copy(dst, src)
+	}()
+
+	go func() {
+		defer wg.Done()
+		defer func() { _ = src.Close() }()
 		_, _ = io.Copy(src, dst)
 	}()
-	_, _ = io.Copy(dst, src)
-}
 
-// connectDB connects to the MySQL database using the SSH tunnel
-func connectDB(config DBConfig, localAddr string) (*sql.DB, error) {
-	dsn := fmt.Sprintf("%s:%s@tcp(%s)/%s", config.Username, config.Password, localAddr, config.DBName)
-	return sql.Open("mysql", dsn)
+	wg.Wait()
 }
 
 //endregion

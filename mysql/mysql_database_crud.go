@@ -1,892 +1,762 @@
 package mysql
 
 import (
-	"database/sql"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/go-yaaf/yaaf-common/database"
-	. "github.com/go-yaaf/yaaf-common/entity"
+	"github.com/go-yaaf/yaaf-common/entity"
 	"github.com/go-yaaf/yaaf-common/logger"
 	"github.com/go-yaaf/yaaf-common/messaging"
 )
 
+const mysqlErrDupKeyName uint16 = 1061
+
+var tmpTableSeq atomic.Uint64
+
 // region Database basic CRUD methods ----------------------------------------------------------------------------------
 
-// Get a single entity by ID
-//
-// param: factory - Entity factory
-// param: entityID - Entity id
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: Entity, error
-func (dbs *MySqlDatabase) Get(factory EntityFactory, entityID string, keys ...string) (result Entity, err error) {
-
-	var (
-		rows *sql.Rows
-		fe   error
-	)
-
-	result = factory()
-
-	defer func() {
-		if fe != nil {
-			if result != nil {
-				result = nil
-			}
-		}
-	}()
+// Get retrieves a single entity by ID.
+func (dbs *MySqlDatabase) Get(ctx context.Context, factory entity.EntityFactory, entityID string, keys ...string) (entity.Entity, error) {
+	ctx = ensureContext(ctx)
 
 	if entityID == "" {
 		return nil, fmt.Errorf("empty entity id passed to Get operation")
 	}
 
-	SQL := fmt.Sprintf(`SELECT id, data FROM "%s" WHERE id = $1`, tableName(result.TABLE(), keys...))
-
-	if rows, err = dbs.pgDb.Query(SQL, entityID); err != nil {
+	result := factory()
+	tblName := tableName(result.TABLE(), keys...)
+	if err := validateIdentifier(tblName); err != nil {
 		return nil, err
 	}
 
-	// Connection is released to pool only after rows is closed.
+	sqlStmt := fmt.Sprintf("SELECT `id`, `data` FROM `%s` WHERE `id` = ?", tblName)
+	rows, err := dbs.pgDb.QueryContext(ctx, sqlStmt, entityID)
+	if err != nil {
+		return nil, err
+	}
 	defer func() { _ = rows.Close() }()
 
 	if !rows.Next() {
+		if err = rows.Err(); err != nil {
+			return nil, fmt.Errorf("error iterating rows for id %s: %w", entityID, err)
+		}
 		return nil, fmt.Errorf("no row fetched for id: %s", entityID)
 	}
 
-	jsonDoc := JsonDoc{}
+	var jsonDoc entity.JsonDoc
 	if err = rows.Scan(&jsonDoc.Id, &jsonDoc.Data); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to scan row for id %s: %w", entityID, err)
 	}
 
-	if err = Unmarshal([]byte(jsonDoc.Data), &result); err != nil {
-		return nil, err
+	if err = entity.Unmarshal([]byte(jsonDoc.Data), &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal entity %s: %w", entityID, err)
 	}
 
-	return
+	return result, nil
 }
 
-// Exists Check if entity exists by ID
-//
-// param: factory - Entity factory
-// param: entityID - Entity id
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: bool, error
-func (dbs *MySqlDatabase) Exists(factory EntityFactory, entityID string, keys ...string) (result bool, err error) {
+// Exists checks whether an entity exists by ID.
+func (dbs *MySqlDatabase) Exists(ctx context.Context, factory entity.EntityFactory, entityID string, keys ...string) (bool, error) {
+	ctx = ensureContext(ctx)
 
-	SQL := fmt.Sprintf(`SELECT id FROM "%s" WHERE id = $1`, tableName(factory().TABLE(), keys...))
-
-	if rows, err := dbs.pgDb.Query(SQL, entityID); err != nil {
+	tblName := tableName(factory().TABLE(), keys...)
+	if err := validateIdentifier(tblName); err != nil {
 		return false, err
-	} else {
-		result = rows.Next()
-		_ = rows.Close()
-		return result, nil
 	}
+
+	sqlStmt := fmt.Sprintf("SELECT `id` FROM `%s` WHERE `id` = ?", tblName)
+	rows, err := dbs.pgDb.QueryContext(ctx, sqlStmt, entityID)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	exists := rows.Next()
+	if err = rows.Err(); err != nil {
+		return false, err
+	}
+	return exists, nil
 }
 
-// List Get list of entities by IDs
-//
-// param: factory - Entity factory
-// param: entityIDs - List of Entity IDs
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: []Entity, error
-func (dbs *MySqlDatabase) List(factory EntityFactory, entityIDs []string, keys ...string) (list []Entity, err error) {
+// List retrieves multiple entities by their IDs.
+func (dbs *MySqlDatabase) List(ctx context.Context, factory entity.EntityFactory, entityIDs []string, keys ...string) ([]entity.Entity, error) {
+	ctx = ensureContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	var (
-		rows *sql.Rows
-	)
-
-	list = make([]Entity, 0)
-
-	// For empty list of ids, return empty list
+	list := make([]entity.Entity, 0, len(entityIDs))
 	if len(entityIDs) == 0 {
 		return list, nil
 	}
 
-	table := tableName(factory().TABLE(), keys...)
-	SQL := fmt.Sprintf(`SELECT id, data FROM "%s" WHERE id = ANY($1)`, table)
-	if rows, err = dbs.pgDb.Query(SQL, entityIDs); err != nil {
-		return
+	tblName := tableName(factory().TABLE(), keys...)
+	if err := validateIdentifier(tblName); err != nil {
+		return nil, err
+	}
+
+	sqlStmt := fmt.Sprintf("SELECT `id`, `data` FROM `%s` WHERE `id` IN (%s)", tblName, sqlPlaceholders(len(entityIDs)))
+	rows, err := dbs.pgDb.QueryContext(ctx, sqlStmt, stringsToAny(entityIDs)...)
+	if err != nil {
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
 	for rows.Next() {
-		jsonDoc := JsonDoc{}
+		var jsonDoc entity.JsonDoc
 		if err = rows.Scan(&jsonDoc.Id, &jsonDoc.Data); err != nil {
-			return
-		} else {
-			entity := factory()
-			if err = Unmarshal([]byte(jsonDoc.Data), &entity); err == nil {
-				list = append(list, entity)
-			}
+			return nil, fmt.Errorf("failed to scan row: %w", err)
 		}
+		ent := factory()
+		if err = entity.Unmarshal([]byte(jsonDoc.Data), &ent); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal entity %s: %w", jsonDoc.Id, err)
+		}
+		list = append(list, ent)
 	}
-	return
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating over rows: %w", err)
+	}
+	return list, nil
 }
 
-// Insert new entity
-//
-// param: entity - The entity to insert
-// return: Inserted Entity, error
-func (dbs *MySqlDatabase) Insert(entity Entity) (added Entity, err error) {
-	var (
-		result sql.Result
-		data   []byte
-	)
+// Insert adds a new entity to the database.
+func (dbs *MySqlDatabase) Insert(ctx context.Context, ent entity.Entity) (entity.Entity, error) {
+	ctx = ensureContext(ctx)
 
-	tblName := tableName(entity.TABLE(), entity.KEY())
-
-	SQL := fmt.Sprintf(sqlInsert, tblName)
-	if data, err = Marshal(entity); err != nil {
-		return
-	}
-
-	if result, err = dbs.pgDb.Exec(SQL, entity.ID(), data); err != nil {
-		return
-	}
-
-	if affected, err := result.RowsAffected(); err != nil {
+	tblName := tableName(ent.TABLE(), ent.KEY())
+	if err := validateIdentifier(tblName); err != nil {
 		return nil, err
-	} else if affected == 0 {
-		err = fmt.Errorf("no row affected when inserting new entity")
 	}
-	added = entity
 
-	// Publish the change
-	dbs.publishChange(AddEntity, added)
-	return
+	data, err := entity.Marshal(ent)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal entity: %w", err)
+	}
+
+	sqlStmt := fmt.Sprintf(sqlInsert, tblName)
+	result, err := dbs.pgDb.ExecContext(ctx, sqlStmt, ent.ID(), data)
+	if err != nil {
+		return nil, err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if affected == 0 {
+		return nil, fmt.Errorf("no row affected when inserting new entity")
+	}
+
+	dbs.publishChange(ctx, entity.AddEntity, ent)
+	return ent, nil
 }
 
-// Update existing entity
-//
-// param: entity - The entity to update
-// return: Updated Entity, error
-func (dbs *MySqlDatabase) Update(entity Entity) (updated Entity, err error) {
+// Update modifies an existing entity in the database.
+func (dbs *MySqlDatabase) Update(ctx context.Context, ent entity.Entity) (entity.Entity, error) {
+	ctx = ensureContext(ctx)
 
-	var (
-		result sql.Result
-		data   []byte
-	)
-
-	tblName := tableName(entity.TABLE(), entity.KEY())
-	SQL := fmt.Sprintf(sqlUpdate, tblName)
-	if data, err = Marshal(entity); err != nil {
-		return
+	tblName := tableName(ent.TABLE(), ent.KEY())
+	if err := validateIdentifier(tblName); err != nil {
+		return nil, err
 	}
 
-	if result, err = dbs.pgDb.Exec(SQL, entity.ID(), data); err != nil {
-		return
+	data, err := entity.Marshal(ent)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal entity: %w", err)
 	}
 
-	var affected int64
-	if affected, err = result.RowsAffected(); err != nil {
-		return
-	} else if affected == 0 {
+	sqlStmt := fmt.Sprintf(sqlUpdate, tblName)
+	result, err := dbs.pgDb.ExecContext(ctx, sqlStmt, data, ent.ID())
+	if err != nil {
+		return nil, err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if affected == 0 {
 		return nil, fmt.Errorf("no row affected when executing update operation")
 	}
-	updated = entity
 
-	// Publish the change
-	dbs.publishChange(UpdateEntity, entity)
-	return
+	dbs.publishChange(ctx, entity.UpdateEntity, ent)
+	return ent, nil
 }
 
-// Upsert Update entity or insert it if it does not exist
-//
-// param: entity - The entity to update
-// return: Updated Entity, error
-func (dbs *MySqlDatabase) Upsert(entity Entity) (updated Entity, err error) {
-	var (
-		result sql.Result
-		data   []byte
-	)
+// Upsert updates an entity if it exists or inserts it otherwise.
+func (dbs *MySqlDatabase) Upsert(ctx context.Context, ent entity.Entity) (entity.Entity, error) {
+	ctx = ensureContext(ctx)
 
-	tblName := tableName(entity.TABLE(), entity.KEY())
-	SQL := fmt.Sprintf(sqlUpsert, tblName)
-	if data, err = Marshal(entity); err != nil {
-		return
+	tblName := tableName(ent.TABLE(), ent.KEY())
+	if err := validateIdentifier(tblName); err != nil {
+		return nil, err
 	}
 
-	if result, err = dbs.pgDb.Exec(SQL, entity.ID(), data); err != nil {
-		return
+	data, err := entity.Marshal(ent)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal entity: %w", err)
 	}
 
-	var affected int64
-	if affected, err = result.RowsAffected(); err != nil {
-		return
-	} else if affected == 0 {
+	sqlStmt := fmt.Sprintf(sqlUpsert, tblName)
+	result, err := dbs.pgDb.ExecContext(ctx, sqlStmt, ent.ID(), data, data)
+	if err != nil {
+		return nil, err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if affected == 0 {
 		return nil, fmt.Errorf("no row affected when executing upsert operation")
 	}
-	updated = entity
 
-	// Publish the change
-	dbs.publishChange(UpdateEntity, entity)
-	return
+	dbs.publishChange(ctx, entity.UpdateEntity, ent)
+	return ent, nil
 }
 
-// Delete entity
-//
-// param: factory - Entity factory
-// param: entityID - Entity ID to delete
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: error
-func (dbs *MySqlDatabase) Delete(factory EntityFactory, entityID string, keys ...string) (err error) {
-	var (
-		affected int64
-		result   sql.Result
-	)
-	entity := factory()
+// Delete removes an entity by ID.
+func (dbs *MySqlDatabase) Delete(ctx context.Context, factory entity.EntityFactory, entityID string, keys ...string) error {
+	ctx = ensureContext(ctx)
 
-	// Get entity
-	deleted, er := dbs.Get(factory, entityID, keys...)
-	if er != nil {
-		return er
+	ent := factory()
+	tblName := tableName(ent.TABLE(), keys...)
+	if err := validateIdentifier(tblName); err != nil {
+		return err
 	}
 
-	tblName := tableName(entity.TABLE(), keys...)
-	SQL := fmt.Sprintf(sqlDelete, tblName)
-	if result, err = dbs.pgDb.Exec(SQL, entityID); err != nil {
-		return
+	deleted, err := dbs.Get(ctx, factory, entityID, keys...)
+	if err != nil {
+		return err
 	}
 
-	if affected, err = result.RowsAffected(); err != nil {
-		return
-	} else if affected == 0 {
+	sqlStmt := fmt.Sprintf(sqlDelete, tblName)
+	result, err := dbs.pgDb.ExecContext(ctx, sqlStmt, entityID)
+	if err != nil {
+		return err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
 		return fmt.Errorf("no row affected when executing delete operation")
 	}
 
-	// Publish the change
-	dbs.publishChange(DeleteEntity, deleted)
-	return
+	dbs.publishChange(ctx, entity.DeleteEntity, deleted)
+	return nil
 }
 
 //endregion
 
 // region Database bulk CRUD methods -----------------------------------------------------------------------------------
 
-// BulkInsert Insert multiple entities to database in a single transaction (all must be of the same type)
-//
-// param: entities - List of entities to insert
-// return: Number of inserted entities, error
-func (dbs *MySqlDatabase) BulkInsert(entities []Entity) (affected int64, err error) {
-
+// BulkInsert inserts multiple entities in a single statement (all must belong to the same table).
+func (dbs *MySqlDatabase) BulkInsert(ctx context.Context, entities []entity.Entity) (int64, error) {
+	ctx = ensureContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if len(entities) == 0 {
 		return 0, nil
 	}
 
-	// Get the table
-	table := tableName(entities[0].TABLE(), entities[0].KEY())
+	tblName := tableName(entities[0].TABLE(), entities[0].KEY())
+	if err := validateIdentifier(tblName); err != nil {
+		return 0, err
+	}
+
 	valueStrings := make([]string, 0, len(entities))
 	valueArgs := make([]any, 0, len(entities)*2)
-	i := 0
-	for _, entity := range entities {
-		valueStrings = append(valueStrings, fmt.Sprintf("($%d, $%d)", i*2+1, i*2+2))
-		valueArgs = append(valueArgs, entity.ID())
-		bytes, _ := Marshal(entity)
-		valueArgs = append(valueArgs, string(bytes))
-		i++
-	}
-	SQL := fmt.Sprintf(`INSERT INTO "%s" (id, data) VALUES %s`, table, strings.Join(valueStrings, ","))
-
-	var (
-		result sql.Result
-	)
-	if result, err = dbs.pgDb.Exec(SQL, valueArgs...); err != nil {
-		return
+	for _, ent := range entities {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		bytes, err := entity.Marshal(ent)
+		if err != nil {
+			return 0, fmt.Errorf("failed to marshal entity %s: %w", ent.ID(), err)
+		}
+		valueStrings = append(valueStrings, "(?, ?)")
+		valueArgs = append(valueArgs, ent.ID(), string(bytes))
 	}
 
-	if affected, err = result.RowsAffected(); err != nil {
-		return
-	} else if affected == 0 {
+	sqlStmt := fmt.Sprintf("INSERT INTO `%s` (`id`, `data`) VALUES %s", tblName, strings.Join(valueStrings, ","))
+	result, err := dbs.pgDb.ExecContext(ctx, sqlStmt, valueArgs...)
+	if err != nil {
+		return 0, err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
 		return affected, fmt.Errorf("no row affected when executing bulk insert operation")
 	}
 
-	// Publish the change
-	for _, entity := range entities {
-		dbs.publishChange(AddEntity, entity)
+	for _, ent := range entities {
+		dbs.publishChange(ctx, entity.AddEntity, ent)
 	}
-	return
+	return affected, nil
 }
 
-// BulkUpdate Update multiple entities to database in a single transaction (all must be of the same type)
-//
-// param: entities - List of entities to update
-// return: Number of updated entities, error
-func (dbs *MySqlDatabase) BulkUpdate(entities []Entity) (affected int64, err error) {
-
+// BulkUpdate updates multiple entities within a single transaction.
+func (dbs *MySqlDatabase) BulkUpdate(ctx context.Context, entities []entity.Entity) (int64, error) {
+	ctx = ensureContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if len(entities) == 0 {
 		return 0, nil
 	}
 
-	var (
-		tx *sql.Tx
-	)
-
-	// Start transaction
-	if tx, err = dbs.pgDb.Begin(); err != nil {
-		return
+	tx, err := dbs.pgDb.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
 	}
-
-	// Loop over entities and update each entity within the transaction scope
-	for _, entity := range entities {
-		table := tableName(entity.TABLE(), entity.KEY())
-		SQL := fmt.Sprintf(sqlUpdate, table)
-		data, _ := Marshal(entity)
-		if _, err = dbs.pgDb.Exec(SQL, entity.ID(), data); err != nil {
+	committed := false
+	defer func() {
+		if !committed {
 			_ = tx.Rollback()
+		}
+	}()
+
+	for _, ent := range entities {
+		if err = ctx.Err(); err != nil {
+			return 0, err
+		}
+		tblName := tableName(ent.TABLE(), ent.KEY())
+		if err = validateIdentifier(tblName); err != nil {
+			return 0, err
+		}
+		data, marshalErr := entity.Marshal(ent)
+		if marshalErr != nil {
+			return 0, fmt.Errorf("failed to marshal entity %s: %w", ent.ID(), marshalErr)
+		}
+		sqlStmt := fmt.Sprintf(sqlUpdate, tblName)
+		if _, err = tx.ExecContext(ctx, sqlStmt, data, ent.ID()); err != nil {
 			return 0, err
 		}
 	}
 
-	// Commit the transaction
 	if err = tx.Commit(); err != nil {
-		return
-	} else {
-		affected = int64(len(entities))
+		return 0, err
 	}
+	committed = true
 
-	// Publish the changes
-	for _, entity := range entities {
-		dbs.publishChange(UpdateEntity, entity)
+	for _, ent := range entities {
+		dbs.publishChange(ctx, entity.UpdateEntity, ent)
 	}
-	return
+	return int64(len(entities)), nil
 }
 
-// BulkUpsert Upsert multiple entities to database in a single transaction (all must be of the same type)
-//
-// param: entities - List of entities to upsert
-// return: Number of updated entities, error
-func (dbs *MySqlDatabase) BulkUpsert(entities []Entity) (affected int64, err error) {
-
+// BulkUpsert upserts multiple entities within a single transaction.
+func (dbs *MySqlDatabase) BulkUpsert(ctx context.Context, entities []entity.Entity) (int64, error) {
+	ctx = ensureContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if len(entities) == 0 {
 		return 0, nil
 	}
 
-	var (
-		tx *sql.Tx
-	)
-
-	// Start transaction
-	if tx, err = dbs.pgDb.Begin(); err != nil {
-		return
+	tx, err := dbs.pgDb.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
 	}
-
-	// Loop over entities and update each entity within the transaction scope
-	for _, entity := range entities {
-		table := tableName(entity.TABLE(), entity.KEY())
-		SQL := fmt.Sprintf(sqlUpsert, table)
-		data, _ := Marshal(entity)
-		if _, err = dbs.pgDb.Exec(SQL, entity.ID(), data); err != nil {
+	committed := false
+	defer func() {
+		if !committed {
 			_ = tx.Rollback()
+		}
+	}()
+
+	for _, ent := range entities {
+		if err = ctx.Err(); err != nil {
+			return 0, err
+		}
+		tblName := tableName(ent.TABLE(), ent.KEY())
+		if err = validateIdentifier(tblName); err != nil {
+			return 0, err
+		}
+		data, marshalErr := entity.Marshal(ent)
+		if marshalErr != nil {
+			return 0, fmt.Errorf("failed to marshal entity %s: %w", ent.ID(), marshalErr)
+		}
+		sqlStmt := fmt.Sprintf(sqlUpsert, tblName)
+		if _, err = tx.ExecContext(ctx, sqlStmt, ent.ID(), data, data); err != nil {
 			return 0, err
 		}
 	}
 
-	// Commit the transaction
 	if err = tx.Commit(); err != nil {
-		return
-	} else {
-		affected = int64(len(entities))
+		return 0, err
 	}
+	committed = true
 
-	// Publish the changes
-	for _, entity := range entities {
-		dbs.publishChange(UpdateEntity, entity)
+	for _, ent := range entities {
+		dbs.publishChange(ctx, entity.UpdateEntity, ent)
 	}
-	return
+	return int64(len(entities)), nil
 }
 
-// BulkDelete Delete multiple entities from the database in a single transaction (all must be of the same type)
-//
-// param: factory - Entity factory
-// param: entityIDs - List of entities IDs to delete
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: Number of deleted entities, error
-func (dbs *MySqlDatabase) BulkDelete(factory EntityFactory, entityIDs []string, keys ...string) (affected int64, err error) {
-	var (
-		result sql.Result
-		entity = factory()
-	)
-
+// BulkDelete deletes multiple entities by ID in a single statement.
+func (dbs *MySqlDatabase) BulkDelete(ctx context.Context, factory entity.EntityFactory, entityIDs []string, keys ...string) (int64, error) {
+	ctx = ensureContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if len(entityIDs) == 0 {
 		return 0, nil
 	}
 
-	tblName := tableName(entity.TABLE(), keys...)
-
-	// Get the list of deleted entities (for notification)
-	deleted, e := dbs.List(factory, entityIDs, keys...)
-	if e != nil {
-		return 0, e
+	ent := factory()
+	tblName := tableName(ent.TABLE(), keys...)
+	if err := validateIdentifier(tblName); err != nil {
+		return 0, err
 	}
 
-	SQL := fmt.Sprintf(sqlBulkDelete, tblName)
-
-	if result, err = dbs.pgDb.Exec(SQL, entityIDs); err != nil {
-		return
+	// Fetch entities before deletion for change notifications.
+	deleted, err := dbs.List(ctx, factory, entityIDs, keys...)
+	if err != nil {
+		return 0, err
 	}
 
-	if affected, err = result.RowsAffected(); err != nil {
-		return
-	} else if affected == 0 {
+	sqlStmt := fmt.Sprintf("DELETE FROM `%s` WHERE `id` IN (%s)", tblName, sqlPlaceholders(len(entityIDs)))
+	result, err := dbs.pgDb.ExecContext(ctx, sqlStmt, stringsToAny(entityIDs)...)
+	if err != nil {
+		return 0, err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
 		return 0, fmt.Errorf("no row affected when executing delete operation")
 	}
 
-	// Publish the change to the cache
-	for _, ent := range deleted {
-		dbs.publishChange(DeleteEntity, ent)
+	for _, item := range deleted {
+		dbs.publishChange(ctx, entity.DeleteEntity, item)
 	}
-	return
+	return affected, nil
 }
 
 //endregion
 
 // region Database set field methods -----------------------------------------------------------------------------------
 
-// SetField Update a single field of the document in a single transaction
-//
-// param: factory - Entity factory
-// param: entityID - The entity ID to update the field
-// param: field - The field name to update
-// param: value - The field value to update
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: error
-func (dbs *MySqlDatabase) SetField(factory EntityFactory, entityID string, field string, value any, keys ...string) (err error) {
+// SetField updates a single field of an entity JSON document.
+func (dbs *MySqlDatabase) SetField(ctx context.Context, factory entity.EntityFactory, entityID string, field string, value any, keys ...string) error {
+	ctx = ensureContext(ctx)
 
-	entity := factory()
-	tblName := tableName(entity.TABLE(), keys...)
-
-	SQL := fmt.Sprintf(`UPDATE "%s" SET data = jsonb_set(data, '{%s}', $1, false) WHERE id = $2`, tblName, field)
-
-	args := make([]any, 0)
-	args = append(args, value)
-	args = append(args, entityID)
-
-	if _, err = dbs.pgDb.Exec(SQL, args...); err != nil {
-		return
+	tblName := tableName(factory().TABLE(), keys...)
+	if err := validateIdentifier(tblName); err != nil {
+		return err
+	}
+	if err := validateIdentifier(field); err != nil {
+		return err
 	}
 
-	// Get the updated entity and publish the change
-	if updated, fer := dbs.Get(factory, entityID, keys...); fer == nil {
-		dbs.publishChange(UpdateEntity, updated)
+	valJSON, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Errorf("failed to marshal field value for %q: %w", field, err)
 	}
-	return
+
+	sqlStmt := fmt.Sprintf("UPDATE `%s` SET `data` = JSON_SET(`data`, '%s', CAST(? AS JSON)) WHERE `id` = ?", tblName, jsonPath(field))
+	if _, err = dbs.pgDb.ExecContext(ctx, sqlStmt, string(valJSON), entityID); err != nil {
+		return err
+	}
+
+	if updated, fer := dbs.Get(ctx, factory, entityID, keys...); fer == nil {
+		dbs.publishChange(ctx, entity.UpdateEntity, updated)
+	}
+	return nil
 }
 
-// SetFields Update some fields of the document in a single transaction
-//
-// param: factory - Entity factory
-// param: entityID - The entity ID to update the field
-// param: fields - A map of field-value pairs to update
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: error
-func (dbs *MySqlDatabase) SetFields(factory EntityFactory, entityID string, fields map[string]any, keys ...string) (err error) {
+// SetFields updates multiple fields of an entity JSON document.
+func (dbs *MySqlDatabase) SetFields(ctx context.Context, factory entity.EntityFactory, entityID string, fields map[string]any, keys ...string) error {
+	ctx = ensureContext(ctx)
 
 	for f, v := range fields {
-		if er := dbs.SetField(factory, entityID, f, v, keys...); er != nil {
-			return er
+		if err := dbs.SetField(ctx, factory, entityID, f, v, keys...); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// BulkSetFields Update specific field of multiple entities in a single transaction (eliminates the need to fetch - change - update)
-//
-// param: factory - Entity factory
-// param: field - The field name to update
-// param: values - The map of entity Id to field value
-// param: keys - Sharding key(s) (for sharded entities and multi-tenant support)
-// return: Number of updated entities, error
-func (dbs *MySqlDatabase) BulkSetFields(factory EntityFactory, field string, values map[string]any, keys ...string) (affected int64, error error) {
-
+// BulkSetFields updates a specific field of multiple entities using a session-scoped temporary table.
+func (dbs *MySqlDatabase) BulkSetFields(ctx context.Context, factory entity.EntityFactory, field string, values map[string]any, keys ...string) (affected int64, err error) {
+	ctx = ensureContext(ctx)
+	if err = ctx.Err(); err != nil {
+		return 0, err
+	}
 	if len(values) == 0 {
 		return 0, nil
 	}
 
-	// Determine the type of the field
-	sqlType := dbs.getSqlType(values)
-
-	// Create temp table to map entity to field id
-	tmpTable := fmt.Sprintf("ch%d", time.Now().UnixMilli())
-	createTmp := fmt.Sprintf("create TEMP table %s (id character varying PRIMARY KEY NOT NULL, val %s)", tmpTable, sqlType)
-	if _, err := dbs.pgDb.Exec(createTmp); err != nil {
+	tblName := tableName(factory().TABLE(), keys...)
+	if err = validateIdentifier(tblName); err != nil {
+		return 0, err
+	}
+	if err = validateIdentifier(field); err != nil {
 		return 0, err
 	}
 
-	// Bulk Insert values
-	valueStrings := make([]string, 0, len(values))
-	valueArgs := make([]any, 0, len(values)*2)
-	i := 0
-	for id, val := range values {
-		valueStrings = append(valueStrings, fmt.Sprintf("($%d, $%d)", i*2+1, i*2+2))
-		valueArgs = append(valueArgs, id)
-		valueArgs = append(valueArgs, val)
-		i++
-	}
-	SQL := fmt.Sprintf(`INSERT INTO "%s" (id, val) VALUES %s`, tmpTable, strings.Join(valueStrings, ","))
-	if _, err := dbs.pgDb.Exec(SQL, valueArgs...); err != nil {
+	// Pin all temporary-table statements to a single MySQL session connection.
+	conn, err := dbs.pgDb.Conn(ctx)
+	if err != nil {
 		return 0, err
 	}
+	defer func() { _ = conn.Close() }()
 
-	// Create bulk update statement
-	entity := factory()
-	tblName := tableName(entity.TABLE(), keys...)
-
-	SQL = fmt.Sprintf("UPDATE %s SET data['%s'] = to_jsonb(%s.val) FROM %s WHERE %s.id = %s.id", tblName, field, tmpTable, tmpTable, tmpTable, tblName)
-
-	// Drop the temp table
+	tmpTable := fmt.Sprintf("ch%d_%d", time.Now().UnixNano(), tmpTableSeq.Add(1))
+	createTmp := fmt.Sprintf("CREATE TEMPORARY TABLE `%s` (`id` VARCHAR(255) NOT NULL PRIMARY KEY, `val` JSON)", tmpTable)
+	if _, err = conn.ExecContext(ctx, createTmp); err != nil {
+		return 0, err
+	}
 	defer func() {
-		DROP := fmt.Sprintf("DROP TABLE %s", tmpTable)
-		_, _ = dbs.pgDb.Exec(DROP)
+		dropStmt := fmt.Sprintf("DROP TEMPORARY TABLE IF EXISTS `%s`", tmpTable)
+		_, _ = conn.ExecContext(context.Background(), dropStmt)
 	}()
 
-	// Execute update
-	if result, err := dbs.pgDb.Exec(SQL); err != nil {
+	valueStrings := make([]string, 0, len(values))
+	valueArgs := make([]any, 0, len(values)*2)
+	for id, val := range values {
+		valJSON, marshalErr := json.Marshal(val)
+		if marshalErr != nil {
+			return 0, fmt.Errorf("failed to marshal value for id %q: %w", id, marshalErr)
+		}
+		valueStrings = append(valueStrings, "(?, CAST(? AS JSON))")
+		valueArgs = append(valueArgs, id, string(valJSON))
+	}
+	insertSQL := fmt.Sprintf("INSERT INTO `%s` (`id`, `val`) VALUES %s", tmpTable, strings.Join(valueStrings, ","))
+	if _, err = conn.ExecContext(ctx, insertSQL, valueArgs...); err != nil {
 		return 0, err
-	} else {
-		return result.RowsAffected()
-	}
-}
-
-// Get the SQL type of the value
-func (dbs *MySqlDatabase) getSqlType(values map[string]any) string {
-
-	typeName := "string"
-	for _, v := range values {
-		typeName = fmt.Sprintf("%T", v)
-		break
-	}
-	if strings.HasPrefix(typeName, "string") {
-		return "character varying"
-	}
-	if strings.HasPrefix(typeName, "float") {
-		return "double precision"
-	}
-	if strings.HasPrefix(typeName, "bool") {
-		return "boolean"
 	}
 
-	// For all other types (numbers, timestamp, enums) return bigint
-	return "bigint"
+	updateSQL := fmt.Sprintf(
+		"UPDATE `%s` t INNER JOIN `%s` tmp ON t.`id` = tmp.`id` SET t.`data` = JSON_SET(t.`data`, '%s', tmp.`val`)",
+		tblName, tmpTable, jsonPath(field),
+	)
+	result, err := conn.ExecContext(ctx, updateSQL)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 //endregion
 
 // region Database Query methods ---------------------------------------------------------------------------------------
 
-// Query Helper method to construct query
-//
-// param: factory - Entity factory
-// return: Query object
-func (dbs *MySqlDatabase) Query(factory EntityFactory) database.IQuery {
+// Query returns a new database.IQuery builder for the given entity factory.
+func (dbs *MySqlDatabase) Query(factory entity.EntityFactory) database.IQuery {
 	return &mSqlDatabaseQuery{
 		db:      dbs,
 		factory: factory,
 	}
 }
 
-func (dbs *MySqlDatabase) AdvancedQuery(factory EntityFactory) database.IAdvancedQuery {
-	panic("MySqlDatabase: IAdvancedQuery is not implemented/supported")
+// AdvancedQuery returns a database.IAdvancedQuery whose analytic Compute method returns database.NOT_IMPLEMENTED.
+func (dbs *MySqlDatabase) AdvancedQuery(factory entity.EntityFactory) database.IAdvancedQuery {
+	return &unsupportedAdvancedQuery{
+		mSqlDatabaseQuery: &mSqlDatabaseQuery{
+			db:      dbs,
+			factory: factory,
+		},
+	}
 }
 
 //endregion
 
 // region Database DDL methods -----------------------------------------------------------------------------------------
 
-// ExecuteDDL create table and indexes
-//
-// param: ddl - The ddl parameter is a map of strings (table names) to array of strings (list of fields to index)
-// return: error
-func (dbs *MySqlDatabase) ExecuteDDL(ddl map[string][]string) (err error) {
+// ExecuteDDL creates tables and functional JSON indexes described by the ddl map (table name -> indexed fields).
+func (dbs *MySqlDatabase) ExecuteDDL(ctx context.Context, ddl map[string][]string) error {
+	ctx = ensureContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for table, fields := range ddl {
-
-		SQL := fmt.Sprintf(ddlCreateTable, table)
-		if _, err = dbs.pgDb.Exec(SQL); err != nil {
-			logger.Error("%s error: %s", SQL, err.Error())
-			return
+		if err := validateIdentifier(table); err != nil {
+			return err
+		}
+		createTableSQL := fmt.Sprintf(ddlCreateTable, table)
+		if _, err := dbs.pgDb.ExecContext(ctx, createTableSQL); err != nil {
+			logger.Error("%s error: %s", createTableSQL, err.Error())
+			return err
 		}
 		for _, field := range fields {
-			SQL = fmt.Sprintf(ddlCreateIndex, table, field, table, field)
-			if _, err = dbs.pgDb.Exec(SQL); err != nil {
-				logger.Error("%s error: %s", SQL, err.Error())
-				return
+			if err := validateIdentifier(field); err != nil {
+				return err
+			}
+			createIndexSQL := fmt.Sprintf(ddlCreateIndex, table, field, table, jsonPath(field))
+			if _, err := dbs.pgDb.ExecContext(ctx, createIndexSQL); err != nil {
+				var mysqlErr *mysqldriver.MySQLError
+				if errors.As(err, &mysqlErr) && mysqlErr.Number == mysqlErrDupKeyName {
+					continue
+				}
+				logger.Error("%s error: %s", createIndexSQL, err.Error())
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-// ExecuteSQL Execute SQL command
-//
-// param: sql - The SQL command to execute
-// param: args - Statement arguments
-// return: Number of affected records, error
-func (dbs *MySqlDatabase) ExecuteSQL(sql string, args ...any) (int64, error) {
-	if result, err := dbs.pgDb.Exec(sql, args...); err != nil {
-		logger.Error("%s error: %s", sql, err.Error())
+// ExecuteSQL executes a raw SQL command and returns the number of affected rows.
+func (dbs *MySqlDatabase) ExecuteSQL(ctx context.Context, query string, args ...any) (int64, error) {
+	ctx = ensureContext(ctx)
+	result, err := dbs.pgDb.ExecContext(ctx, query, args...)
+	if err != nil {
+		logger.Error("%s error: %s", query, err.Error())
 		return 0, err
-	} else {
-		if a, er := result.RowsAffected(); er != nil {
-			return 0, er
-		} else {
-			return a, nil
-		}
 	}
+	return result.RowsAffected()
 }
 
-// ExecuteQuery Execute native SQL query
-func (dbs *MySqlDatabase) ExecuteQuery(source, sql string, args ...any) ([]Json, error) {
+// ExecuteQuery executes a native SQL query and returns rows as a slice of entity.Json maps.
+func (dbs *MySqlDatabase) ExecuteQuery(ctx context.Context, source, query string, args ...any) ([]entity.Json, error) {
+	ctx = ensureContext(ctx)
 
-	rows, err := dbs.pgDb.Query(sql, args...)
+	rows, err := dbs.pgDb.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = rows.Close() }()
 
-	// Get column names
 	columns, err := rows.Columns()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get column names: %v", err)
+		return nil, fmt.Errorf("failed to get column names: %w", err)
 	}
-	// Prepare a slice of interface{}'s to represent each column, and a second slice to contain pointers to each item in the columns slice
-	values := make([]interface{}, len(columns))
-	valuePtrs := make([]interface{}, len(columns))
 
+	values := make([]any, len(columns))
+	valuePtrs := make([]any, len(columns))
 	for i := range values {
 		valuePtrs[i] = &values[i]
 	}
 
-	result := make([]Json, 0)
-
-	// Iterate over the rows
+	result := make([]entity.Json, 0)
 	for rows.Next() {
-		// Scan the result into the column pointers
-		if er := rows.Scan(valuePtrs...); er != nil {
-			return nil, fmt.Errorf("failed to scan row: %v", er)
+		if err = rows.Scan(valuePtrs...); err != nil {
+			return nil, fmt.Errorf("failed to scan row: %w", err)
 		}
-		// Create a map and populate it with the row data
-		entry := Json{}
+		entry := make(entity.Json, len(columns))
 		for i, col := range columns {
-			var v any
-			val := values[i]
-
-			// If the column is null, set the value to nil
-			switch t := val.(type) {
-			case int:
-				v = t
-			case int64:
-				v = t
-			case string:
-				v = t
+			if _, hasValue := entry[col]; hasValue {
+				continue
+			}
+			switch t := values[i].(type) {
 			case []byte:
-				v = string(t)
+				entry[col] = string(t)
 			default:
-				v = t
+				entry[col] = t
 			}
-
-			//b, ok := val.([]byte)
-			//if ok {
-			//	v = string(b)
-			//} else {
-			//	v = val
-			//}
-
-			// Do not override values already exists
-			if _, hasValue := entry[col]; !hasValue {
-				entry[col] = v
-			}
-
 		}
 		result = append(result, entry)
 	}
 	if err = rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating over rows: %v", err)
+		return nil, fmt.Errorf("error iterating over rows: %w", err)
 	}
 
 	return result, nil
 }
 
-// ExecuteQueryNew Execute native SQL query
-func (dbs *MySqlDatabase) ExecuteQueryNew(source, sql string, args ...any) ([]Json, error) {
-
-	rows, err := dbs.pgDb.Query(sql, args...)
-	if err != nil {
-		return nil, err
+// DropTable drops a table and its indexes.
+func (dbs *MySqlDatabase) DropTable(ctx context.Context, table string) error {
+	ctx = ensureContext(ctx)
+	if err := validateIdentifier(table); err != nil {
+		return err
 	}
-
-	// Get column names
-	columns, err := rows.Columns()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get column names: %v", err)
+	sqlStmt := fmt.Sprintf(ddlDropTable, table)
+	if _, err := dbs.pgDb.ExecContext(ctx, sqlStmt); err != nil {
+		logger.Error("%s error: %s", sqlStmt, err.Error())
+		return err
 	}
-
-	colTypes, err := rows.ColumnTypes()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get column types: %v", err)
-	}
-
-	// Prepare a slice of interface{}'s to represent each column, and a second slice to contain pointers to each item in the columns slice
-	values := make([]any, 0)
-	valuePtrs := make([]any, 0)
-
-	for _, ct := range colTypes {
-		dbType := ct.DatabaseTypeName()
-		val := dbs.createPlaceHolder(dbType)
-		values = append(values, val)
-		valuePtrs = append(valuePtrs, &val)
-	}
-
-	result := make([]Json, 0)
-
-	// Iterate over the rows
-	for rows.Next() {
-		// Scan the result into the column pointers
-		if er := rows.Scan(valuePtrs...); er != nil {
-			return nil, fmt.Errorf("failed to scan row: %v", er)
-		}
-		// Create a map and populate it with the row data
-		entry := Json{}
-		for i, col := range columns {
-			//var v any
-			//val := values[i]
-
-			// Do not override values already exists
-			if _, hasValue := entry[col]; !hasValue {
-				entry[col] = values[i]
-			}
-
-		}
-		result = append(result, entry)
-	}
-	if err = rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating over rows: %v", err)
-	}
-
-	return result, nil
+	return nil
 }
 
-// DropTable Drop table and indexes
-//
-// param: table - Table name to drop
-// return: error
-func (dbs *MySqlDatabase) DropTable(table string) (err error) {
-	SQL := fmt.Sprintf(ddlDropTable, table)
-	if _, err = dbs.pgDb.Exec(SQL); err != nil {
-		logger.Error("%s error: %s", SQL, err.Error())
+// PurgeTable truncates all content from a table.
+func (dbs *MySqlDatabase) PurgeTable(ctx context.Context, table string) error {
+	ctx = ensureContext(ctx)
+	if err := validateIdentifier(table); err != nil {
+		return err
 	}
-	return
-}
-
-// PurgeTable Fast delete table content (truncate)
-//
-// param: table - Table name to purge
-// return: error
-func (dbs *MySqlDatabase) PurgeTable(table string) (err error) {
-	SQL := fmt.Sprintf(ddlPurgeTable, table)
-	if _, err = dbs.pgDb.Exec(SQL); err != nil {
-		logger.Error("%s error: %s", SQL, err.Error())
+	sqlStmt := fmt.Sprintf(ddlPurgeTable, table)
+	if _, err := dbs.pgDb.ExecContext(ctx, sqlStmt); err != nil {
+		logger.Error("%s error: %s", sqlStmt, err.Error())
+		return err
 	}
-	return
-}
-
-func (dbs *MySqlDatabase) createPlaceHolder(dbTypeName string) any {
-	switch dbTypeName {
-	case "CHAR":
-		return ""
-	case "VARCHAR":
-		return ""
-	case "TEXT":
-		return ""
-	case "DATETIME":
-		return int64(0)
-	case "DATE":
-		return int64(0)
-	case "TINYINT":
-		return int64(0)
-	case "INT":
-		return int64(0)
-	case "DECIMAL":
-		return float64(0)
-
-	}
-	logger.Error("Unhandled DB type: %s, convert to string", dbTypeName)
-	return ""
+	return nil
 }
 
 //endregion
 
 // region PRIVATE SECTION ----------------------------------------------------------------------------------------------
 
-// publishChange Publish entity change to the message bus:
-//
-//	Topic: 		ENTITY_<accountId> or ENTITY_system
-//	Payload:		The entity
-//	OpCode:		1=Add, 2=Update, 3=Delete
-//	Addressee:		The entity table name
-//	SessionId:		The shard key
-//
-// param: action - The action on the entity
-// param: entity - The changed entity
-func (dbs *MySqlDatabase) publishChange(action EntityAction, entity Entity) {
-
-	if dbs.bus == nil || entity == nil {
+// publishChange publishes an entity mutation event to the configured message bus.
+func (dbs *MySqlDatabase) publishChange(ctx context.Context, action entity.EntityAction, ent entity.Entity) {
+	if dbs.bus == nil || ent == nil {
 		return
 	}
 
-	// Set topic in the format of: ENTITY-{Table}-{Key}
-	topic := fmt.Sprintf("%s-%s-%s", messaging.EntityMessageTopic, entity.TABLE(), entity.KEY())
-	addressee := reflect.TypeOf(entity).String()
-	idx := strings.LastIndex(addressee, ".")
-	addressee = addressee[idx+1:]
+	topic := fmt.Sprintf("%s-%s-%s", messaging.EntityMessageTopic, ent.TABLE(), ent.KEY())
+	addressee := reflect.TypeOf(ent).String()
+	if idx := strings.LastIndex(addressee, "."); idx >= 0 {
+		addressee = addressee[idx+1:]
+	}
 
-	if dbs.bus != nil {
-		msg := messaging.EntityMessage{
-			BaseMessage: messaging.BaseMessage{
-				MsgTopic:     topic,
-				MsgOpCode:    int(action),
-				MsgAddressee: addressee,
-				MsgSessionId: entity.ID(),
-			},
-			MsgPayload: entity,
-		}
-		if err := dbs.bus.Publish(&msg); err != nil {
-			logger.Warn("error publishing change: %s", err.Error())
-		}
+	msg := messaging.EntityMessage{
+		BaseMessage: messaging.BaseMessage{
+			MsgTopic:     topic,
+			MsgOpCode:    int(action),
+			MsgAddressee: addressee,
+			MsgSessionId: ent.ID(),
+		},
+		MsgPayload: ent,
+	}
+	if err := dbs.bus.Publish(ensureContext(ctx), &msg); err != nil {
+		logger.Warn("error publishing change: %s", err.Error())
 	}
 }
 
 // endregion
 
-// region Datastore  methods -------------------------------------------------------------------------------------------
+// region Datastore methods --------------------------------------------------------------------------------------------
 
-// IndexExists tests if index exists
-func (dbs *MySqlDatabase) IndexExists(indexName string) (exists bool) {
-	// TODO: Add implementation
+// IndexExists checks whether an index exists (not yet implemented).
+func (dbs *MySqlDatabase) IndexExists(ctx context.Context, indexName string) bool {
 	return false
 }
 
-// CreateIndex creates an index (without mapping)
-func (dbs *MySqlDatabase) CreateIndex(indexName string) (name string, err error) {
-	// TODO: Add implementation
+// CreateIndex creates an index without mapping (not yet implemented).
+func (dbs *MySqlDatabase) CreateIndex(ctx context.Context, indexName string) (string, error) {
 	return indexName, fmt.Errorf("not implemented")
 }
 
-// CreateEntityIndex creates an index of entity and add entity field mapping
-func (dbs *MySqlDatabase) CreateEntityIndex(factory EntityFactory, key string) (name string, err error) {
-	// TODO: Add implementation
+// CreateEntityIndex creates an index for an entity (not yet implemented).
+func (dbs *MySqlDatabase) CreateEntityIndex(ctx context.Context, factory entity.EntityFactory, key string) (string, error) {
 	return key, fmt.Errorf("not implemented")
 }
 
-// ListIndices returns a list of all indices matching the pattern
-func (dbs *MySqlDatabase) ListIndices(pattern string) (map[string]int, error) {
-	// TODO: Add implementation
+// ListIndices returns all indices matching the pattern (not yet implemented).
+func (dbs *MySqlDatabase) ListIndices(ctx context.Context, pattern string) (map[string]int, error) {
 	return nil, fmt.Errorf("not implemented")
 }
 
-// DropIndex drops an index
-func (dbs *MySqlDatabase) DropIndex(indexName string) (ack bool, err error) {
-	// TODO: Add implementation
+// DropIndex drops an index (not yet implemented).
+func (dbs *MySqlDatabase) DropIndex(ctx context.Context, indexName string) (bool, error) {
 	return false, fmt.Errorf("not implemented")
 }
 

@@ -1,6 +1,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	"github.com/go-yaaf/yaaf-common-mysql/mysql"
 	"github.com/stretchr/testify/require"
@@ -17,7 +18,7 @@ func TestMySqlDatabase(t *testing.T) {
 	db, err := mysql.NewMySqlDatabase(uri)
 	require.NoError(t, err)
 
-	err = db.Ping(2, 5)
+	err = db.Ping(context.Background(), 2, 5)
 	require.NoError(t, err)
 }
 
@@ -31,11 +32,11 @@ func TestMySqlDatabaseOverSsh(t *testing.T) {
 	db, err := mysql.NewMySqlDatabase(uri)
 	require.NoError(t, err)
 
-	err = db.Ping(2, 5)
+	err = db.Ping(context.Background(), 2, 5)
 	require.NoError(t, err)
 
 	query := fmt.Sprintf("select * from table_name limit %d", 100)
-	list, er := db.ExecuteQuery("", query)
+	list, er := db.ExecuteQuery(context.Background(), "", query)
 	require.NoError(t, er)
 
 	for _, row := range list {

@@ -4,27 +4,75 @@
 name: Test and Publish
 env:
   major: 1
-  minor: 2
+  minor: 3
+  # Toggle the "Vulnerability scan" step: 'true' to run it, 'false' to skip it.
+  run_vuln_scan: 'true'
 on:
   push:
     branches: [ "main" ]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # ensures tags are fetched
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: 1.24.0
+          go-version: 1.26.x
 
       - name: Get dependencies
         run: go get -v -t ./...
 
+      - name: Vet
+        run: go vet ./...
+
+      - name: Vulnerability scan
+        if: ${{ env.run_vuln_scan == 'true' }}
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+
+          # Policy: FAIL on reachable vulnerabilities in this module's own code or its
+          # dependencies (we can fix those by bumping a dependency). WARN — but don't fail —
+          # on standard-library vulnerabilities: those are remediated only by a Go toolchain
+          # upgrade, which the '1.26.x' go-version above picks up automatically as soon as a
+          # patched release is published. This keeps CI honest about dependency risk without
+          # blocking on stdlib CVEs that have no released fix yet.
+          govulncheck -format json ./... > govulncheck.json || true
+          govulncheck ./... || true   # human-readable log in the CI output
+
+          SEL='select(.finding).finding | select(.trace[0].function != null)'
+          STD=$(jq -r "$SEL | select(.trace[0].module==\"stdlib\") | .osv" govulncheck.json | sort -u)
+          DEP=$(jq -r "$SEL | select(.trace[0].module!=\"stdlib\") | .osv" govulncheck.json | sort -u)
+
+          for id in $STD; do echo "::warning::Standard-library vulnerability $id — fixed by a Go toolchain upgrade (auto-applied via go-version 1.26.x)"; done
+          if [ -n "$DEP" ]; then
+            for id in $DEP; do echo "::error::Reachable dependency/code vulnerability $id — update the affected module"; done
+            exit 1
+          fi
+          echo "No reachable dependency or first-party vulnerabilities."
+
       - name: Test
         run: go test -v ./...
+
+      - name: Compute next version
+        id: version
+        run: |
+          prefix="v${{ env.major }}.${{ env.minor }}."
+          last=$(git tag -l "${prefix}*" --sort=-v:refname | head -n 1)
+          if [ -z "$last" ]; then
+          patch=1
+          else
+          patch=$(( ${last#${prefix}} + 1 ))
+          fi
+          echo "tag=${prefix}${patch}" >> "$GITHUB_OUTPUT"
 
       - name: Create Release
         id: create_release
@@ -32,12 +80,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: v${{ env.major }}.${{ env.minor }}.${{ github.run_number }}
-          release_name: v${{ env.major }}.${{ env.minor }}.${{ github.run_number }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          release_name: ${{ steps.version.outputs.tag }}
           draft: false
           prerelease: false
 
       - name: Update Go package repository
-        run: curl https://proxy.golang.org/github.com/go-yaaf/yaaf-common-mysql/@v/v${{ env.major }}.${{ env.minor }}.${{ github.run_number }}.info
+        run: curl https://proxy.golang.org/github.com/go-yaaf/yaaf-common-mysql/@v/${{ steps.version.outputs.tag }}.info
         env:
           GOPROXY: proxy.golang.org

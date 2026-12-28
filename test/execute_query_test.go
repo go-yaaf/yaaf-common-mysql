@@ -1,6 +1,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	"github.com/go-yaaf/yaaf-common-mysql/mysql"
 	"github.com/go-yaaf/yaaf-common/database"
@@ -15,7 +16,7 @@ func TestExecuteQuery(t *testing.T) {
 	db, err := mysql.NewMySqlDatabase(uri)
 	require.NoError(t, err)
 
-	err = db.Ping(2, 5)
+	err = db.Ping(context.Background(), 2, 5)
 	require.NoError(t, err)
 
 	runQuery(db)
@@ -37,7 +38,7 @@ func runQuery(db database.IDatabase) {
 
 	query := fmt.Sprintf(SQL, cp)
 
-	list, er := db.ExecuteQuery("", query)
+	list, er := db.ExecuteQuery(context.Background(), "", query)
 	if er != nil {
 		panic(er)
 	}
